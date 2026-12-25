@@ -345,17 +345,21 @@ class Bot:
 
     # ---------- order construction ----------
     def buy_order(self, mint, sol):
+        # agent-fun/replay/v2 order schema: quote_lamports + slippage cap
         return {"client_id": self.next_client_id(), "mint": mint,
                 "side": "buy",
-                "sol_lamports": str(int(round(sol * LAMPORTS)))}
+                "quote_lamports": str(int(round(sol * LAMPORTS))),
+                "max_slippage_bps": 1500}
 
     def sell_order(self, mint, frac_bps):
-        order = {"client_id": self.next_client_id(), "mint": mint,
-                 "side": "sell", "fraction_bps": int(frac_bps)}
         pos = self.positions.get(mint)
+        toks = 0
         if pos and pos.tokens > 0:
-            order["tokens"] = str(int(pos.tokens * frac_bps / 10000.0))
-        return order
+            toks = int(pos.tokens * frac_bps / 10000.0)
+        return {"client_id": self.next_client_id(), "mint": mint,
+                "side": "sell",
+                "token_amount": str(max(1, toks)),
+                "max_slippage_bps": 2000}
 
     def apply_buy_shadow(self, mint, sol):
         m = self.mints[mint]
@@ -556,11 +560,19 @@ def main():
             continue
         mtype = str(pick(msg, "type", "kind", default="")).lower()
         seq = pick(msg, "seq", "sequence", "id", default=0)
-        try:
-            if mtype == "hello":
+        # agent-fun/replay/v2: exactly one reply per batch, echoing seq;
+        # hello/done/unknown lines get NO reply (extra lines break the
+        # harness line protocol).
+        if mtype == "hello":
+            try:
                 bot.on_hello(msg)
-                reply = {"type": "reply", "seq": seq, "orders": []}
-            elif mtype in ("batch", "tick", "events", ""):
+            except Exception:
+                pass
+            continue
+        if mtype not in ("batch", "tick", "events", ""):
+            continue
+        try:
+            if True:
                 slot = pick(msg, "slot", "current_slot", "end_slot")
                 if slot is not None:
                     bot.cur_slot = max(bot.cur_slot, int(num(slot)))
@@ -570,6 +582,22 @@ def main():
                 if isinstance(events, list):
                     for ev in events:
                         bot.ingest_event(ev)
+                marks = pick(msg, "marks", default=[])
+                if isinstance(marks, list):
+                    for mk in marks:
+                        if not isinstance(mk, dict):
+                            continue
+                        # marks carry quote/token reserves, no trade flow
+                        bot.ingest_event({
+                            "mint": mk.get("mint"),
+                            "slot": mk.get("slot", bot.cur_slot),
+                            "virtual_sol_reserves":
+                                mk.get("virtual_quote_reserves"),
+                            "virtual_token_reserves":
+                                mk.get("virtual_token_reserves"),
+                            "real_sol_reserves":
+                                mk.get("real_quote_reserves"),
+                        })
                 bot.ingest_portfolio(msg)
                 reply = {"type": "reply", "seq": seq, "orders": bot.decide()}
             elif mtype == "done":
